@@ -7,8 +7,8 @@
     fails over to mounting the image via MemProcFS for manual extraction.
 .NOTES
 	Name:		VolAutomation (Volatility Automation)
-	Version:	0.2
-	Date:		2026-07-16
+	Version:	0.3
+	Date:		2026-07-17
 	Author:		Arzan Elchidana
 #>
 
