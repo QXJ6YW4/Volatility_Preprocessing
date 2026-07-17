@@ -19,14 +19,14 @@ param(
 )
 
 $tools_folder = "$PSScriptRoot\Volatility3"
-$memprocfs_exe = "C:\tools\MemProcFS\MemProcFS.exe" # UPDATE THIS PATH
+$memprocfs_exe = "$PSScriptRoot\MemProcFS\MemProcFS.exe" 
 $mount_drive = "M"
 
-if (-not (Test-Path "${output_folder}\Working\Mem_Analysis")) {
-    mkdir "${output_folder}\Working\Mem_Analysis" | Out-Null
+if (-not (Test-Path "${output_folder}\Working\$(hostname)")) {
+    mkdir "${output_folder}\Working\$(hostname)" | Out-Null
 }
 
-Start-Transcript -Path "${output_folder}\Working\Mem_Analysis\VolTriage_Process-processing-log-$((get-date).tostring("yyyy-MM-dd_HHmmss")).txt"
+Start-Transcript -Path "${output_folder}\Working\$(hostname)\VolTriage_Process-processing-log-$((get-date).tostring("yyyy-MM-dd_HHmmss")).txt"
 
 Write-Host "___  ___  ______  _____   "
 Write-Host "   | |  \/_____ \/  _  \  "
@@ -88,11 +88,12 @@ if ($LASTEXITCODE -ne 0 -or [bool]$layerError -or [bool]$symbolError) {
         Write-Host "[X] FATAL: Cannot pass .E01 files to MemProcFS. Extract to .RAW or mount via Arsenal Image Mounter." -ForegroundColor Red
     } else {
         Write-Host "[+] Launching MemProcFS on drive ${mount_drive}:\" -ForegroundColor Green
-        Start-Process -FilePath $memprocfs_exe -ArgumentList "-device `"$input_path`" -mount $mount_drive -forensic 1" -NoNewWindow
+        Start-Process -FilePath $memprocfs_exe -ArgumentList "-device `"$input_path`" -forensic 1" -NoNewWindow
         
         Write-Host "[*] Allowing 10 seconds for VMM engine to initialize virtual file system..."
         Start-Sleep -Seconds 10
-        Write-Host "[+] Fallback complete. You may now manually extract artifacts from ${mount_drive}:\sys\" -ForegroundColor Green
+        Write-Host "[+] Fallback complete. You may now analyse
+		" -ForegroundColor Green
     }
 } 
 else {
@@ -156,25 +157,39 @@ else {
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.driverscan.DriverScan | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.driverscan.txt"
     Write-Host "Processing Handles with Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.handles.Handles | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.handles.txt"
-    Write-Host "Scanning for file objects present in memory with Volatility"
+    <#Write-Host "Scanning for file objects present in memory with Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.filescan.FileScan | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.filescan.txt"
     Write-Host "dumping lsa secrets with Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.cachedump.Cachedump | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.cachedump.txt"
     Write-Host "dumping credential hashes with Volatility"
-    & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.lsadump.Lsadump | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.lsadump.txt"
+    & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.lsadump.Lsadump | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.lsadump.txt" #>
     Write-Host "Listing tree based on drivers and attached devices"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.devicetree.DeviceTree | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.devicetree.txt"
     Write-Host "Determines if any loaded drivers were hidden by a rootkit via windows.drivermodule.DriverModule"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.malware.drivermodule.DriverModule | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.drivermodule.txt"
     Write-Host "Extract Import Address Table to list API (functions) used by a program contained in external libraries via windows.iat.IAT"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.iat.IAT | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.iat.txt"
-    Write-Host "Lists the loaded modules via windows.malware.ldrmodules.LdrModules"
-    & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.ldrmodules.LdrModules | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.ldrmodules.txt"
+    Write-Host "Lists the loaded modules via windows.ldrmodules.LdrModules"
+    & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.malware.ldrmodules.LdrModules | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.ldrmodules.txt"
     Write-Host "Looks for signs of Skeleton Key malware"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.malware.skeleton_key_check.Skeleton_Key_Check | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.skeletonkeycheck.txt"
     Write-Host "Dumping full process memmaps"
     & "${tools_folder}\vol.exe" -r pretty -o "${dump_dir}\memdump" --single-location "file://${vol_input_path}" windows.memmap.Memmap --dump | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.memmap.txt"
-    Write-Host "Creating Timeline with Volatility"
+    Write-Host "Extracting details of Virtual Address Descriptor (VAD) nodes"
+    & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.vadinfo.VadInfo | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.vadinfo.txt"
+	Write-Host "Detect rootkits by identifying hidden processes using windows.psxview"
+    & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.malware.psxview.PsXView | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.psxview.txt"
+	Write-Host "Check for hollowed processes using windows.hollowprocesses"
+    & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.malware.hollowprocesses.HollowProcesses | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.hollowprocess.txt"
+	Write-Host "Extracting UserAssist registry keys"
+    & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.registry.userassist.UserAssist | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.userassist.txt"
+	Write-Host "Extracting Application Compatibility Cache (ShimCache) Data"
+    & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.shimcachemem.ShimcacheMem | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.shimcache.txt"
+
+	Write-Host "Extracting AmCache Data"
+    & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.registry.amcache.Amcache | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.amcache.txt"
+	
+	Write-Host "Creating Timeline with Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" timeliner.Timeliner | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.Memory.Timeline.txt"
 
 }
