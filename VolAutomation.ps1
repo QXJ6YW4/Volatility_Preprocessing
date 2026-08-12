@@ -20,6 +20,7 @@ param(
 
 $tools_folder = "$PSScriptRoot\Volatility3"
 $memprocfs_exe = "$PSScriptRoot\MemProcFS\MemProcFS.exe" 
+$loki_exe = "$PSScriptRoot\loki\loki.exe"
 # $mount_drive = "M"
 
 # 1. Convert standard Windows path to the URI format required by Volatility
@@ -222,10 +223,12 @@ else {
 	Write-Host "Extracting Application Compatibility Cache (ShimCache) Data"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.shimcachemem.ShimcacheMem | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.shimcache.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.shimcachemem.ShimcacheMem | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.shimcache.csv"
-
 	Write-Host "Extracting AmCache Data"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.registry.amcache.Amcache | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.amcache.txt"
-	
+	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.registry.amcache.Amcache | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.amcache.csv"
+	Write-Host "List process threads using Volatility"
+    & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.threads.Threads | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.threads.txt"
+	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.threads.Threads | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.threads.csv"
 	Write-Host "Creating Timeline with Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" timeliner.Timeliner | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.Memory.Timeline.txt" 
 	
@@ -234,12 +237,29 @@ else {
     # ====================================================================
 	Write-Host "Hashing all the files which were dumped"
 	Get-ChildItem -Path ${dump_dir} -File -Recurse | Get-FileHash -Algorithm SHA256 | Select-Object Algorithm, Hash, Path | Export-Csv -Path "${output_folder}\Extracted\Extracted-File_hash.${hostname}.csv" -NoTypeInformation
+
+	# ====================================================================
+	# Loki IOC Scan
+	# ====================================================================
+	Write-Host "Starting Loki IOC scan on extracted files..." -ForegroundColor Cyan
+	
+	# Making the log file dynamic so it doesn't overwrite if you process multiple dumps
+	$loki_log = "${output_folder}\Extracted\loki_scan_${hostname}.log"
+	Write-Host "Loki Signature Update...." -ForegroundColor Cyan
+	Start-Process -FilePath "$PSScriptRoot\Loki\loki-upgrader.exe" -Wait -NoNewWindow
+	if (Test-Path $loki_exe) {
+		Write-Host "Scanning directory: ${dump_dir}"
+		# Executes Loki using the --noprocscan flag, passes the dynamic dump directory, and sets the dynamic log path
+		Start-Process -FilePath $loki_exe -ArgumentList "--noprocscan -p `"${dump_dir}`" -l `"${loki_log}`"" -Wait -NoNewWindow
+		Write-Host "Loki scan complete. Log saved to: ${loki_log}" -ForegroundColor Green
+	} else {
+		Write-Host "[!] Loki executable not found at ${loki_exe}. Skipping IOC scan." -ForegroundColor Yellow
+	}
+
 }
-
-
 
 $end = Get-Date
 $time = ($end - $start).TotalSeconds
-Write-Host ("Processing completed at {0} in {1:n1} Seconds" -f $end.tostring("yyyy-MM-dd_HHmmss"), $time)
-Write-Host "Have a nice Day!"
+Write-Host ("Processing completed at {0} in {1:n1} Seconds" -f $end.tostring("yyyy-MM-dd_HHmmss"), $time) -ForegroundColor Red
+Write-Host "Have a PRIME Day!" -ForegroundColor Cyan
 Stop-Transcript
