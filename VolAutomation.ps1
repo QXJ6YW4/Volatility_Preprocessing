@@ -1,14 +1,15 @@
 <#
 .SYNOPSIS
-	Automatic memory processing script with MemProcFS fallback
+	Automatic memory processing script with MemProcFS fallback & Loki IOC scanning
 .DESCRIPTION
 	This script automates memory processing using Volatility3. If Volatility fails 
     (e.g., due to Windows 11 24H2/25H2 DTB translation errors), it automatically 
-    fails over to mounting the image via MemProcFS for manual extraction.
+    fails over to mounting the image via MemProcFS, extracting process dumps, 
+    hashing all files, and scanning extracted binaries using Loki.
 .NOTES
 	Name:		VolAutomation (Volatility Automation)
-	Version:	0.3
-	Date:		2026-07-20
+	Version:	0.6
+	Date:		2026-08-12
 	Author:		Arzan Elchidana
 #>
 
@@ -18,10 +19,12 @@ param(
     [Parameter(Mandatory=$false)][string] $hostname
 )
 
+# Tool paths
 $tools_folder = "$PSScriptRoot\Volatility3"
 $memprocfs_exe = "$PSScriptRoot\MemProcFS\MemProcFS.exe" 
-$loki_exe = "$PSScriptRoot\loki\loki.exe"
-# $mount_drive = "M"
+$loki_exe     = "$PSScriptRoot\Loki\loki.exe"
+$loki_upd     = "$PSScriptRoot\Loki\loki-upgrader.exe"
+$mount_drive  = "M"
 
 # 1. Convert standard Windows path to the URI format required by Volatility
 $vol_input_path = $input_path
@@ -37,7 +40,7 @@ if ($vol_input_path -match '^[a-zA-Z]:') {
 Write-Host "[*] Testing memory image compatibility with Volatility (windows.info)..." -ForegroundColor Cyan
 $infoOutput = & "${tools_folder}\vol.exe" -v --single-location "file://${vol_input_path}" windows.info 2>&1
 
-$layerError = $infoOutput | Select-String -Pattern "Unsatisfied requirement plugins.Info.kernel.layer_name"
+$layerError  = $infoOutput | Select-String -Pattern "Unsatisfied requirement plugins.Info.kernel.layer_name"
 $symbolError = $infoOutput | Select-String -Pattern "pdbconv.py"
 
 # Store the failure state in a variable so we can use it multiple times
@@ -65,7 +68,7 @@ Write-Host "Computername: $hostname"
 if (-not (Test-Path "${output_folder}\Working\${hostname}")) { mkdir "${output_folder}\Working\${hostname}" | Out-Null }
 if (-not (Test-Path "${output_folder}\Results\${hostname}")) { mkdir "${output_folder}\Results\${hostname}" | Out-Null }
 
-# Start Transcript (Fixed the $(hostname) typo here!)
+# Start Transcript
 $start = Get-Date
 $start_string = $start.tostring("yyyy-MM-dd_HHmmss")
 Start-Transcript -Path "${output_folder}\Working\${hostname}\VolTriage_Process-processing-log-${start_string}.txt"
@@ -108,12 +111,58 @@ if ($volatility_failed) {
     if ($input_path -match "\.e01$") {
         Write-Host "[X] FATAL: Cannot pass .E01 files to MemProcFS. Extract to .RAW or mount via Arsenal Image Mounter." -ForegroundColor Red
     } else {
-        Write-Host "[+] Launching MemProcFS..." -ForegroundColor Green
-        Start-Process -FilePath $memprocfs_exe -ArgumentList "-device `"$input_path`" -forensic 1" -NoNewWindow
+        Write-Host "[+] Launching MemProcFS in a new window..." -ForegroundColor Green
         
-        Write-Host "[*] Allowing 10 seconds for VMM engine to initialize virtual file system..."
-        Start-Sleep -Seconds 10
-        Write-Host "[+] Fallback complete. You may now analyze." -ForegroundColor Green
+        # Launching without -NoNewWindow so the user can see the progress clearly
+        Start-Process -FilePath $memprocfs_exe -ArgumentList "-device `"$input_path`" -mount $mount_drive -forensic 1"
+        
+        Write-Host ""
+        Write-Host "[!] ACTION REQUIRED: MemProcFS is currently analyzing the memory in the new console window." -ForegroundColor Yellow
+        Write-Host "    Please monitor that window. Wait until it completes its initialization and forensic processing." -ForegroundColor Yellow
+        Write-Host ""
+        Read-Host "--> Press [ENTER] here once MemProcFS has finished to begin minidump extraction and Loki scanning"
+
+        # Automated extraction of MemProcFS Process Minidumps
+        $dump_dest = "${output_folder}\Extracted\${hostname}\MemProcFS_Dumps"
+        if (-not (Test-Path $dump_dest)) { 
+            New-Item -Path $dump_dest -ItemType Directory -Force | Out-Null 
+        }
+
+        Write-Host "[*] Extracting process minidumps from MemProcFS (\name directory)..." -ForegroundColor Cyan
+        if (Test-Path "${mount_drive}:\name") {
+            $nameFolders = Get-ChildItem -Path "${mount_drive}:\name" -Directory
+            foreach ($folder in $nameFolders) {
+                $folderName = $folder.Name
+                $minidumpPath = Join-Path $folder.FullName "minidump\minidump.dmp"
+                
+                if (Test-Path $minidumpPath) {
+                    $destFile = Join-Path $dump_dest "${folderName}_minidump.dmp"
+                    Write-Host "    Copying dump for $folderName..."
+                    Copy-Item -Path $minidumpPath -Destination $destFile -ErrorAction SilentlyContinue
+                }
+            }
+            Write-Host "[+] Process dumps extracted to $dump_dest" -ForegroundColor Green
+
+            # Hash extracted MemProcFS dumps
+            Write-Host "Hashing extracted MemProcFS process dumps..."
+            Get-ChildItem -Path $dump_dest -File -Recurse | Get-FileHash -Algorithm SHA256 | Select-Object Algorithm, Hash, Path | Export-Csv -Path "${output_folder}\Extracted\Extracted-MemProcFS_File_hash.${hostname}.csv" -NoTypeInformation
+
+            # Run Loki on MemProcFS Dumps
+            $loki_log = "${output_folder}\Extracted\loki_memprocfs_scan_${hostname}.log"
+            Write-Host "Loki Signature Update...." -ForegroundColor Cyan
+            if (Test-Path $loki_upd) {
+                Start-Process -FilePath $loki_upd -Wait -NoNewWindow
+            }
+            if (Test-Path $loki_exe) {
+                Write-Host "Scanning directory: $dump_dest"
+                Start-Process -FilePath $loki_exe -ArgumentList "--noprocscan -p `"$dump_dest`" -l `"$loki_log`"" -Wait -NoNewWindow
+                Write-Host "[+] Loki scan complete. Log saved to: $loki_log" -ForegroundColor Green
+            } else {
+                Write-Host "[!] Loki executable not found at ${loki_exe}. Skipping scan." -ForegroundColor Yellow
+            }
+        } else {
+            Write-Host "[!] Could not access drive ${mount_drive}:\name. Check MemProcFS mount status." -ForegroundColor Red
+        }
     }
 } 
 else {
@@ -135,101 +184,134 @@ else {
     Write-Host "Listing processes with Volatility"
     & "${tools_folder}\vol.exe" -r pretty -o "${dump_dir}\procdump" --single-location "file://${vol_input_path}" windows.pslist.PsList --dump | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.pslist.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.pslist.PsList | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.pslist.csv"
-	Write-Host "Scanning for processes with Volatility"
+	
+    Write-Host "Scanning for processes with Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.psscan.PsScan | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.psscan.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.psscan.PsScan | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.psscan.csv"
+    
     Write-Host "Processing pstree.PsTree with Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.pstree.PsTree | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.pstree.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.pstree.PsTree | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.pstree.csv"
+    
     Write-Host "Processing netscan with Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.netscan.NetScan | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.netscan.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.netscan.NetScan | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.netscan.csv"
+    
     Write-Host "Processing netstat with Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.netstat.NetStat | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.netstat.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.netstat.NetStat | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.netstat.csv"
+    
     Write-Host "Processing CmdLine with Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.cmdline.CmdLine | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.CmdLine.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.cmdline.CmdLine | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.CmdLine.csv"
+    
     Write-Host "Processing DLLlist with Volatility"
     & "${tools_folder}\vol.exe" -r pretty -o "${dump_dir}\dlldump" --single-location "file://${vol_input_path}" windows.dlllist.DllList --dump | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.DLLList.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.dlllist.DllList | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.DLLList.csv"
+    
     Write-Host "Scanning for mutexes with Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.mutantscan.MutantScan | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.mutantscan.txt"
     & "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.mutantscan.MutantScan | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.mutantscan.csv"
-	Write-Host "Processing list of loaded modules with Volatility"
+	
+    Write-Host "Processing list of loaded modules with Volatility"
     & "${tools_folder}\vol.exe" -r pretty -o "${dump_dir}\moddump" --single-location "file://${vol_input_path}" windows.modules.Modules --dump | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.modules.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.modules.Modules | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.modules.csv"
-    Write-Host "searching hidden and injected code with Volatility malfind"
+    
+    Write-Host "Searching hidden and injected code with Volatility malfind"
     & "${tools_folder}\vol.exe" -r pretty -o "${dump_dir}\malfind"  --single-location "file://${vol_input_path}" windows.malware.malfind.Malfind --dump | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.malfind.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.malware.malfind.Malfind | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.malfind.csv"
+    
     Write-Host "Processing ssdt.SSDT with Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.ssdt.SSDT | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.ssdt.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.ssdt.SSDT | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.ssdt.csv"
+    
     Write-Host "Processing driverirp.DriverIrp with Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.driverirp.DriverIrp | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.driverirp.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.driverirp.DriverIrp | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.driverirp.csv"
+    
     Write-Host "Processing info.Info with Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.info.Info | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.info.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.info.Info | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.info.csv"
+    
     Write-Host "Getting SIDs for each process with Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.getsids.GetSIDs | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.getsids.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.getsids.GetSIDs | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.getsids.csv"
+    
     Write-Host "Listing process token sids with Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.getservicesids.GetServiceSIDs | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.getservicesids.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.getservicesids.GetServiceSIDs | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.getservicesids.csv"
+    
     Write-Host "Processing Driverscan with Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.driverscan.DriverScan | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.driverscan.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.driverscan.DriverScan | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.driverscan.csv"
+    
     Write-Host "Processing Handles with Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.handles.Handles | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.handles.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.handles.Handles | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.handles.csv"
-    <# Comment Write-Host "Scanning for file objects present in memory with Volatility"
+    
+    <# Comment 
+    Write-Host "Scanning for file objects present in memory with Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.filescan.FileScan | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.filescan.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.filescan.FileScan | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.filescan.csv"
     Write-Host "dumping lsa secrets with Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.cachedump.Cachedump | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.cachedump.txt"
     Write-Host "dumping credential hashes with Volatility"
-    & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.lsadump.Lsadump | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.lsadump.txt" Comment#>
+    & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.lsadump.Lsadump | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.lsadump.txt" 
+    Comment#>
+    
     Write-Host "Listing tree based on drivers and attached devices"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.devicetree.DeviceTree | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.devicetree.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.devicetree.DeviceTree | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.devicetree.csv"
+    
     Write-Host "Determines if any loaded drivers were hidden by a rootkit via windows.drivermodule.DriverModule"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.malware.drivermodule.DriverModule | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.drivermodule.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.malware.drivermodule.DriverModule | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.drivermodule.csv"
+    
     Write-Host "Extract Import Address Table to list API (functions) used by a program contained in external libraries via windows.iat.IAT"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.iat.IAT | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.iat.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.iat.IAT | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.iat.csv"
+    
     Write-Host "Lists the loaded modules via windows.ldrmodules.LdrModules"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.malware.ldrmodules.LdrModules | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.ldrmodules.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.malware.ldrmodules.LdrModules | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.ldrmodules.csv"
+    
     Write-Host "Looks for signs of Skeleton Key malware"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.malware.skeleton_key_check.Skeleton_Key_Check | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.skeletonkeycheck.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.malware.skeleton_key_check.Skeleton_Key_Check | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.skeletonkeycheck.csv"
+    
     Write-Host "Dumping full process memmaps"
     & "${tools_folder}\vol.exe" -r pretty -o "${dump_dir}\memdump" --single-location "file://${vol_input_path}" windows.memmap.Memmap --dump | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.memmap.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.memmap.Memmap | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.memmap.csv"
+    
     Write-Host "Extracting details of Virtual Address Descriptor (VAD) nodes"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.vadinfo.VadInfo | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.vadinfo.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.vadinfo.VadInfo | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.vadinfo.csv"
-	Write-Host "Detect rootkits by identifying hidden processes using windows.psxview"
+	
+    Write-Host "Detect rootkits by identifying hidden processes using windows.psxview"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.malware.psxview.PsXView | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.psxview.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.malware.psxview.PsXView | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.psxview.csv"
-	Write-Host "Check for hollowed processes using windows.hollowprocesses"
+	
+    Write-Host "Check for hollowed processes using windows.hollowprocesses"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.malware.hollowprocesses.HollowProcesses | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.hollowprocess.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.malware.hollowprocesses.HollowProcesses | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.hollowprocess.csv"
-	Write-Host "Extracting UserAssist registry keys"
+	
+    Write-Host "Extracting UserAssist registry keys"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.registry.userassist.UserAssist | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.userassist.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.registry.userassist.UserAssist | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.userassist.csv"
-	Write-Host "Extracting Application Compatibility Cache (ShimCache) Data"
+	
+    Write-Host "Extracting Application Compatibility Cache (ShimCache) Data"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.shimcachemem.ShimcacheMem | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.shimcache.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.shimcachemem.ShimcacheMem | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.shimcache.csv"
-	Write-Host "Extracting AmCache Data"
+	
+    Write-Host "Extracting AmCache Data"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.registry.amcache.Amcache | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.amcache.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.registry.amcache.Amcache | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.amcache.csv"
-	Write-Host "List process threads using Volatility"
+	
+    Write-Host "List process threads using Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" windows.threads.Threads | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.threads.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.threads.Threads | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.threads.csv"
-	Write-Host "Creating Timeline with Volatility"
+	
+    Write-Host "Creating Timeline with Volatility"
     & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" timeliner.Timeliner | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.Memory.Timeline.txt" 
 	
 	# ====================================================================
@@ -243,19 +325,20 @@ else {
 	# ====================================================================
 	Write-Host "Starting Loki IOC scan on extracted files..." -ForegroundColor Cyan
 	
-	# Making the log file dynamic so it doesn't overwrite if you process multiple dumps
 	$loki_log = "${output_folder}\Extracted\loki_scan_${hostname}.log"
-	Write-Host "Loki Signature Update...." -ForegroundColor Cyan
-	Start-Process -FilePath "$PSScriptRoot\Loki\loki-upgrader.exe" -Wait -NoNewWindow
+	
+    Write-Host "Loki Signature Update...." -ForegroundColor Cyan
+	if (Test-Path $loki_upd) {
+		Start-Process -FilePath $loki_upd -Wait -NoNewWindow
+	}
+    
 	if (Test-Path $loki_exe) {
 		Write-Host "Scanning directory: ${dump_dir}"
-		# Executes Loki using the --noprocscan flag, passes the dynamic dump directory, and sets the dynamic log path
 		Start-Process -FilePath $loki_exe -ArgumentList "--noprocscan -p `"${dump_dir}`" -l `"${loki_log}`"" -Wait -NoNewWindow
 		Write-Host "Loki scan complete. Log saved to: ${loki_log}" -ForegroundColor Green
 	} else {
 		Write-Host "[!] Loki executable not found at ${loki_exe}. Skipping IOC scan." -ForegroundColor Yellow
 	}
-
 }
 
 $end = Get-Date
