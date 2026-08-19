@@ -22,8 +22,9 @@ param(
 # Tool paths
 $tools_folder = "$PSScriptRoot\Volatility3"
 $memprocfs_exe = "$PSScriptRoot\MemProcFS\MemProcFS.exe" 
-$loki_exe     = "$PSScriptRoot\Loki\loki.exe"
-$loki_upd     = "$PSScriptRoot\Loki\loki-upgrader.exe"
+$loki_dir	  =  "$PSScriptRoot\loki"
+$loki_exe     = "$loki_dir\loki.exe"
+$loki_upd     = "$loki_dir\loki-upgrader.exe"
 $mount_drive  = "M"
 
 # 1. Convert standard Windows path to the URI format required by Volatility
@@ -40,8 +41,12 @@ if ($vol_input_path -match '^[a-zA-Z]:') {
 Write-Host "[*] Testing memory image compatibility with Volatility (windows.info)..." -ForegroundColor Cyan
 $infoOutput = & "${tools_folder}\vol.exe" -v --single-location "file://${vol_input_path}" windows.info 2>&1
 
+#1. Check for specific fatal errors
 $layerError  = $infoOutput | Select-String -Pattern "Unsatisfied requirement plugins.Info.kernel.layer_name"
 $symbolError = $infoOutput | Select-String -Pattern "pdbconv.py"
+
+#2. Check for positive confirmation that the plugin actually worked
+$successCheck = $infoOutput | Select-String - Pattern "NTBuildLab"
 
 # Store the failure state in a variable so we can use it multiple times
 $volatility_failed = ($LASTEXITCODE -ne 0 -or [bool]$layerError -or [bool]$symbolError)
@@ -181,7 +186,7 @@ else {
     if (-not (Test-Path "${dump_dir}\malfind")) { mkdir "${dump_dir}\malfind" | Out-Null }
     if (-not (Test-Path "${dump_dir}\memdump")) { mkdir "${dump_dir}\memdump" | Out-Null }
 
-    Write-Host "Listing processes with Volatility"
+   Write-Host "Listing processes with Volatility"
     & "${tools_folder}\vol.exe" -r pretty -o "${dump_dir}\procdump" --single-location "file://${vol_input_path}" windows.pslist.PsList --dump | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.pslist.txt"
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.pslist.PsList | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.pslist.csv"
 	
@@ -312,12 +317,12 @@ else {
 	& "${tools_folder}\vol.exe" -r csv --single-location "file://${vol_input_path}" windows.threads.Threads | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.threads.csv"
 	
     Write-Host "Creating Timeline with Volatility"
-    & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" timeliner.Timeliner | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.Memory.Timeline.txt" 
+    & "${tools_folder}\vol.exe" -r pretty --single-location "file://${vol_input_path}" timeliner.Timeliner | Out-File -Encoding utf8 -FilePath "${output_folder}\Results\${hostname}\${hostname}.Memory.Timeline.txt"
 	
 	# ====================================================================
     # Hashing Exported Files
     # ====================================================================
-	Write-Host "Hashing all the files which were dumped"
+	Write-Host "Hashing all the files which were dumped" -ForegroundColor Red
 	Get-ChildItem -Path ${dump_dir} -File -Recurse | Get-FileHash -Algorithm SHA256 | Select-Object Algorithm, Hash, Path | Export-Csv -Path "${output_folder}\Extracted\Extracted-File_hash.${hostname}.csv" -NoTypeInformation
 
 	# ====================================================================
@@ -329,15 +334,15 @@ else {
 	
     Write-Host "Loki Signature Update...." -ForegroundColor Cyan
 	if (Test-Path $loki_upd) {
-		Start-Process -FilePath $loki_upd -Wait -NoNewWindow
+			Start-Process -FilePath $loki_upd -WorkingDirectory $loki_dir -Wait -NoNewWindow
 	}
     
 	if (Test-Path $loki_exe) {
-		Write-Host "Scanning directory: ${dump_dir}"
-		Start-Process -FilePath $loki_exe -ArgumentList "--noprocscan -p `"${dump_dir}`" -l `"${loki_log}`"" -Wait -NoNewWindow
-		Write-Host "Loki scan complete. Log saved to: ${loki_log}" -ForegroundColor Green
+			Write-Host "Scanning directory: ${dump_dir}"
+			Start-Process -FilePath $loki_exe -WorkingDirectory $loki_dir -ArgumentList "--noprocscan -p `"${dump_dir}`" -l `"${loki_log}`"" -Wait -NoNewWindow
+			Write-Host "Loki scan complete. Log saved to: ${loki_log}" -ForegroundColor Green
 	} else {
-		Write-Host "[!] Loki executable not found at ${loki_exe}. Skipping IOC scan." -ForegroundColor Yellow
+			Write-Host "[!] Loki executable not found at ${loki_exe}. Skipping IOC scan." -ForegroundColor Yellow
 	}
 }
 
